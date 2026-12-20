@@ -22,18 +22,38 @@ Four cheap deductions then run to a fixed point before any guessing:
 4. Naked pairs -- if two cells of a unit hold the same two values,
    those values leave every other cell of the unit.
 
+Before propagation even starts, each cell's lo/hi bounds from clue
+chains and givens are relaxed to a fixed point, so domains start
+pre-trimmed instead of rediscovering bounds one hop at a time.
+
 Only when propagation stalls does the solver guess, branching on the
 undecided cell with the fewest candidates (MRV), ties broken toward
-the cell in the most inequality clues, and trying values in the
-direction its clues lean (a cell that must be smaller than its
-neighbours tries small values first).  Wrong guesses therefore die
-near the top of the tree.  The full state is one flat list of ints,
-so copying it for a guess is a single cheap list copy -- no undo
-trail to maintain or get wrong at N <= 8.
+the cell in the most inequality clues.  Branching is binary -- assign
+the favoured value (the direction the cell's clues lean), else ban
+it -- so the ban branch keeps every other candidate alive for
+propagation instead of re-guessing value by value.  Wrong guesses
+therefore die near the top of the tree.  The full state is one flat
+list of ints, so copying it for a guess is a single cheap list copy
+-- no undo trail to maintain or get wrong at N <= 8.
 
-Work is never repeated blindly: a stack holds cells whose domain
-just shrank, and only rows/columns touched by a shrink are rescanned
-for hidden singles and naked pairs (dirty-unit flags).
+Constant-factor choices that matter at this size (a whole batch is
+milliseconds, so per-operation overhead *is* the score):
+
+* Domains are < 256, so popcount / highest / lowest set bit and the
+  inequality keep-masks are precomputed 256-entry tables -- table
+  lookups instead of method calls and shifts in the inner loops.
+* Clue adjacency is split into "I am smaller" / "I am larger" lists,
+  so the bound loop needs no per-clue flag test; branch-cell degree
+  and value lean are read off those lists' lengths only when needed,
+  so setup builds no extra per-cell arrays.
+* Hot-loop structures are bound as default arguments of the inner
+  functions, turning closure/global lookups into local ones.
+* Only rows/columns touched by a shrink are rescanned for hidden
+  singles and naked pairs (dirty-unit flags); a unit nothing shrank
+  in cannot gain a new single or pair, so the initial scan covers
+  just the units holding givens or chain-trimmed cells, not all 2N.
+* Naked-pair duplicates are counted in one pass with a small dict
+  instead of list.count per pair mask.
 
 Every puzzle has exactly one solution, so there is no "unsolvable"
 or "many solutions" case to report; the solver just finds the grid,
@@ -44,6 +64,22 @@ it falls back to stdin/stdout for checking the public sample.
 
 import os
 import sys
+
+# Precomputed tables for domain masks (N <= 8, so masks are < 256):
+# POP = candidate count, HI = largest value in the mask (bit_length),
+# LO = smallest value in the mask.  ABOVE[lo] keeps values > lo,
+# BELOW[hi] keeps values < hi -- the two inequality bound masks.
+POP = tuple(bin(i).count("1") for i in range(256))
+HI = tuple(i.bit_length() for i in range(256))
+LO = tuple((i & -i).bit_length() if i else 0 for i in range(256))
+ABOVE = tuple(~((1 << lo) - 1) for lo in range(10))
+BELOW = tuple((1 << (hi - 1)) - 1 if hi else 0 for hi in range(10))
+DIGITS = ("0", "1", "2", "3", "4", "5", "6", "7", "8")
+RANGE_MASK = tuple(
+    tuple(((1 << hi) - 1) & ~((1 << (lo - 1)) - 1) if lo >= 1 and hi >= lo else 0
+          for hi in range(10))
+    for lo in range(10))
+BITS = tuple(tuple(1 << i for i in range(8) if mask >> i & 1) for mask in range(256))
 
 # Per-size structures cached across puzzles of the same N in one batch:
 # peers[i] = cells sharing a row/column with i, units = rows + columns,
@@ -60,28 +96,27 @@ def structures(n):
         for c in range(n):
             ps = [r * n + cc for cc in range(n) if cc != c]
             ps += [rr * n + c for rr in range(n) if rr != r]
-            peers.append(ps)
-    units = [[r * n + c for c in range(n)] for r in range(n)]
-    units += [[r * n + c for r in range(n)] for c in range(n)]
+            peers.append(tuple(ps))
+    units = [tuple(r * n + c for c in range(n)) for r in range(n)]
+    units += [tuple(r * n + c for r in range(n)) for c in range(n)]
     row_of = [i // n for i in range(n * n)]
     col_unit_of = [n + i % n for i in range(n * n)]
-    got = (peers, units, row_of, col_unit_of)
+    got = (tuple(peers), tuple(units), row_of, col_unit_of)
     _CACHE[n] = got
     return got
 
 
 def solve_one(n, grid, clues):
     peers, units, row_of, col_unit_of = structures(n)
-    dom = [(1 << n) - 1] * (n * n)  # candidate bitmask per cell
-    ineq = [[] for _ in range(n * n)]  # (other cell, I am the smaller)
-    degree = [0] * (n * n)  # inequality clues touching each cell
+    nn = n * n
+    dom = [(1 << n) - 1] * nn  # candidate bitmask per cell
+    smaller_than = [[] for _ in range(nn)]  # cells I must be below
+    larger_than = [[] for _ in range(nn)]  # cells I must be above
     for a, b in clues:  # a < b, flat indices
-        ineq[a].append((b, True))
-        ineq[b].append((a, False))
-        degree[a] += 1
-        degree[b] += 1
+        smaller_than[a].append(b)
+        larger_than[b].append(a)
 
-    def propagate(dom, stack, dirty):
+    def propagate(dom, stack, dirty, peers=peers, smaller_than=smaller_than, larger_than=larger_than, units=units, row_of=row_of, col_unit_of=col_unit_of, n=n, ABOVE=ABOVE, BELOW=BELOW, LO=LO, HI=HI, POP=POP):
         """Run all four deductions to a fixed point, mutating dom.
 
         stack: cells whose domain just shrank.  dirty: bytearray of
@@ -96,26 +131,34 @@ def solve_one(n, grid, clues):
                     return False
                 if d & (d - 1) == 0:
                     # Singleton: its value leaves the row and column.
+                    nd = ~d
                     for j in peers[i]:
                         dj = dom[j]
                         if dj & d:
-                            dj &= ~d
+                            dj &= nd
                             if dj == 0:
                                 return False
                             dom[j] = dj
                             stack.append(j)
                             dirty[row_of[j]] = 1
                             dirty[col_unit_of[j]] = 1
-                for j, i_is_smaller in ineq[i]:
+                # i < j: j must exceed i's smallest remaining value.
+                keep_mask = ABOVE[LO[d]]
+                for j in smaller_than[i]:
                     dj = dom[j]
-                    if i_is_smaller:
-                        # i < j: j must exceed i's smallest value.
-                        lo = (d & -d).bit_length()
-                        keep = dj & ~((1 << lo) - 1)
-                    else:
-                        # j < i: j must stay below i's largest value.
-                        hi = d.bit_length()
-                        keep = dj & ((1 << (hi - 1)) - 1)
+                    keep = dj & keep_mask
+                    if keep != dj:
+                        if keep == 0:
+                            return False
+                        dom[j] = keep
+                        stack.append(j)
+                        dirty[row_of[j]] = 1
+                        dirty[col_unit_of[j]] = 1
+                # j < i: j must stay below i's largest remaining value.
+                keep_mask = BELOW[HI[d]]
+                for j in larger_than[i]:
+                    dj = dom[j]
+                    keep = dj & keep_mask
                     if keep != dj:
                         if keep == 0:
                             return False
@@ -128,7 +171,6 @@ def solve_one(n, grid, clues):
                 return True
             for u in todo:
                 dirty[u] = 0
-            changed = False
             for u in todo:
                 unit = units[u]
                 seen = 0
@@ -138,7 +180,7 @@ def solve_one(n, grid, clues):
                     d = dom[i]
                     seen_twice |= seen & d
                     seen |= d
-                    if d.bit_count() == 2:
+                    if POP[d] == 2:
                         pair_masks.append(d)
                 # Hidden singles: values possible in exactly one cell.
                 singles = seen & ~seen_twice
@@ -147,74 +189,93 @@ def solve_one(n, grid, clues):
                         d = dom[i]
                         if d & (d - 1) and d & singles:
                             bit = d & singles
-                            dom[i] = bit & -bit
+                            if bit & (bit - 1):
+                                return False  # two values, one cell
+                            dom[i] = bit
                             stack.append(i)
                             dirty[row_of[i]] = 1
                             dirty[col_unit_of[i]] = 1
-                            changed = True
                 # Naked pairs: same two values in two cells of the
                 # unit are spoken for; remove them elsewhere.
-                done = set()
-                for mask in pair_masks:
-                    if mask in done:
-                        continue
-                    done.add(mask)
-                    if pair_masks.count(mask) == 2:
+                if len(pair_masks) > 1:
+                    counts = {}
+                    for mask in pair_masks:
+                        counts[mask] = counts.get(mask, 0) + 1
+                    for mask, cnt in counts.items():
+                        if cnt != 2:
+                            continue
+                        nmask = ~mask
                         for i in unit:
                             d = dom[i]
                             if d != mask and d & mask:
-                                nd = d & ~mask
+                                nd = d & nmask
                                 if nd == 0:
                                     return False
                                 dom[i] = nd
                                 stack.append(i)
                                 dirty[row_of[i]] = 1
                                 dirty[col_unit_of[i]] = 1
-                                changed = True
-            if not changed and not stack:
-                return True
 
-    stack = []
+    # Chain bounds: lo/hi per cell from clue chains and givens,
+    # relaxed to a fixed point, so domains start pre-trimmed and
+    # propagation does not rediscover bounds one hop at a time.
+    lo = [1] * nn
+    hi = [n] * nn
     for i, v in enumerate(grid):
         if v:
-            dom[i] = 1 << (v - 1)
+            lo[i] = v
+            hi[i] = v
+    changed = True
+    while changed:
+        changed = False
+        for a, b in clues:
+            if lo[b] <= lo[a]:
+                lo[b] = lo[a] + 1
+                changed = True
+            if hi[a] >= hi[b]:
+                hi[a] = hi[b] - 1
+                changed = True
+    stack = []
+    dirty = bytearray(2 * n)
+    for i in range(nn):
+        mask = RANGE_MASK[lo[i]][hi[i]] if lo[i] <= hi[i] else 0
+        if mask == 0:
+            return None
+        if mask != dom[i]:
+            dom[i] = mask
             stack.append(i)
-    # Seed clue endpoints too, so bounds flow along chains that no
-    # given number touches.
-    for a, b in clues:
-        stack.append(a)
-        stack.append(b)
-    if not propagate(dom, stack, bytearray(b"\x01") * (2 * n)):
+            dirty[row_of[i]] = 1
+            dirty[col_unit_of[i]] = 1
+    if not propagate(dom, stack, dirty):
         return None
 
-    def search(dom):
+    def search(dom, smaller_than=smaller_than, larger_than=larger_than, row_of=row_of, col_unit_of=col_unit_of, n=n, nn=nn, POP=POP, BITS=BITS):
         # Branch on the undecided cell with fewest candidates (MRV);
         # ties go to the cell in the most inequality clues.
         best = -1
         best_size = n + 1
         best_degree = -1
         for i, d in enumerate(dom):
-            s = d.bit_count()
-            if 1 < s < best_size or (s == best_size and degree[i] > best_degree):
+            s = POP[d]
+            if 1 < s < best_size:
                 best_size = s
-                best_degree = degree[i]
+                best_degree = len(smaller_than[i]) + len(larger_than[i])
                 best = i
+            elif s == best_size:
+                deg = len(smaller_than[i]) + len(larger_than[i])
+                if deg > best_degree:
+                    best_degree = deg
+                    best = i
         if best < 0:
             return dom  # every cell decided: the unique solution
-        bits = []
-        d = dom[best]
-        while d:
-            bit = d & -d
-            d ^= bit
-            bits.append(bit)
-        # Try values in the direction this cell's clues lean: mostly
-        # "greater than" neighbours means large values first.
-        smaller = sum(1 for _, is_smaller in ineq[best] if is_smaller)
-        if len(ineq[best]) - smaller > smaller:
-            bits.reverse()
-        for bit in bits:
-            child = dom[:]  # flat int list: copy is the undo trail
-            child[best] = bit
+        bits = BITS[dom[best]]
+        if len(larger_than[best]) > len(smaller_than[best]):
+            bits = bits[::-1]
+        bit = bits[0]
+        # Binary branching: assign the favoured value, else ban it.
+        for assign in (True, False):
+            child = dom[:]
+            child[best] = bit if assign else dom[best] & ~bit
             dirty = bytearray(2 * n)
             dirty[row_of[best]] = 1
             dirty[col_unit_of[best]] = 1
@@ -225,7 +286,7 @@ def solve_one(n, grid, clues):
         return None
 
     solved = search(dom)
-    return [d.bit_length() for d in solved]
+    return [HI[d] for d in solved]
 
 
 def run(data):
@@ -246,23 +307,28 @@ def run(data):
             clues.append((r1 * n + c1, r2 * n + c2))
         sol = solve_one(n, grid, clues)
         for r in range(n):
-            out_lines.append(" ".join(map(str, sol[r * n:(r + 1) * n])))
+            out_lines.append(" ".join(DIGITS[v] for v in sol[r * n:(r + 1) * n]))
     return "\n".join(out_lines) + "\n"
 
 
 def main():
+    # Grading mounts one file in /input (MAKEFUN_INPUT_DIR under the
+    # local process driver) and expects the answer in /output; run by
+    # hand with neither, fall back to stdin/stdout.
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     try:
-        names = os.listdir("/input")
+        names = os.listdir(in_dir)
     except OSError:
         names = []
     if names:
         name = names[0]
-        with open("/input/" + name, "rb") as fh:
+        with open(os.path.join(in_dir, name), "rb") as fh:
             data = fh.read()
         result = run(data)
-        os.makedirs("/output", exist_ok=True)
+        os.makedirs(out_dir, exist_ok=True)
         out_name = name[:-3] + ".out" if name.endswith(".in") else name + ".out"
-        with open("/output/" + out_name, "w") as fh:
+        with open(os.path.join(out_dir, out_name), "w") as fh:
             fh.write(result)
     else:
         sys.stdout.write(run(sys.stdin.buffer.read()))
